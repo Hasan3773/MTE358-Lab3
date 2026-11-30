@@ -41,21 +41,13 @@ IN_IFACES = ['r1-eth0', 'r1-eth1']
 #   6. Aggregate /8 to 10.0.0.0/8 via decoy r3 (10.0.13.2, r1-eth2) [LPM specificity test]
 #   7. Default /0 to 0.0.0.0/0 via decoy r3 (10.0.13.2, r1-eth2)
 ROUTES = [
-    (..., ..., ...),   # TODO: 1. Specific /24 to 10.0.2.0/24 via r2
-    (..., ..., ...),   # TODO: 2. Duplicate /24 to 10.0.2.0/24 via decoy r3
-    (..., ..., ...),   # TODO: 3. Specific /24 to 10.0.3.0/24 via r2
-    (..., ..., ...),   # TODO: 4. Specific /24 to 10.0.4.0/24 via r2
-    (..., ..., ...),   # TODO: 5. Local /24 back towards h1
-    (..., ..., ...),   # TODO: 6. Aggregate /8 to 10.0.0.0/8 via decoy r3
-    (..., ..., ...),   # TODO: 7. Default /0 to 0.0.0.0/0 via decoy r3
-]
-
-# Per-destination TTL policy table.
-#   • 'set40'     → overwrite TTL with 40
-#   • 'decrement' → subtract 1 from incoming TTL (drop if incoming TTL <= 1)
-TTL_POLICIES = [
-    ('10.0.2.0/24', 'set40'),      # Traffic to h2 subnet: force TTL = 40
-    ('10.0.4.0/24', 'decrement'),  # Traffic to h4 subnet: TTL := TTL - 1
+    ("10.0.2.0/24", "10.0.12.2", "r1-eth1"),   # TODO: 1. Specific /24 to 10.0.2.0/24 via r2
+    ("10.0.2.0/24", "10.0.13.2", "r1-eth2"),   # TODO: 2. Duplicate /24 to 10.0.2.0/24 via decoy r3
+    ("10.0.3.0/24", "10.0.12.2", "r1-eth1"),   # TODO: 3. Specific /24 to 10.0.3.0/24 via r2
+    ("10.0.4.0/24", "10.0.12.2", "r1-eth1"),   # TODO: 4. Specific /24 to 10.0.4.0/24 via r2
+    ("10.0.1.0/24", "10.0.1.1", "r1-eth0"),   # TODO: 5. Local /24 back towards h1
+    ("10.0.0.0/8", "10.0.13.2", "r1-eth2"),   # TODO: 6. Aggregate /8 to 10.0.0.0/8 via decoy r3
+    ("0.0.0.0/0", "10.0.13.2", "r1-eth2"),   # TODO: 7. Default /0 to 0.0.0.0/0 via decoy r3
 ]
 
 # Disable kernel forwarding to ensure only THIS script forwards on r1.
@@ -69,13 +61,32 @@ def lpm_select(dst_ip_str):
     If no matching route is found, return (None, None).
     """
     # TODO: Parse dst_ip_str using ipaddress.ip_address.
+    ip = ip_address(dst_ip_str)
+    next_hop_ip = None
+    egress_iface = None
+    highest_prefix = None
+
     # TODO: Iterate over ROUTES and find the entry with the longest prefix
     #       length containing the destination address.
+    for dst,hop,interface in ROUTES:
+        net = ip_network(dst)
+        if ip not in net:
+            continue
+        prefix = net.prefixlen
+
+        if highest_prefix is None or prefix > highest_prefix:
+            next_hop_ip = hop
+            egress_iface = interface
+            highest_prefix = prefix     
+        elif prefix == highest_prefix and hop < next_hop_ip:
+            next_hop_ip = hop
+            egress_iface = interface
+
     # TODO: If multiple matching entries share the same longest prefix length,
     #       break ties by picking the one with the lexicographically smaller
     #       next_hop_ip string (e.g. "10.0.12.2" < "10.0.13.2").
     # TODO: Return (next_hop_ip, egress_iface) or (None, None).
-    return (None, None)
+    return (next_hop_ip, egress_iface)
 
 def clear_len_cksum(layer):
     """
@@ -89,6 +100,14 @@ def clear_len_cksum(layer):
             except Exception:
                 pass
 
+# Per-destination TTL policy table.
+#   • 'set40'     → overwrite TTL with 40
+#   • 'decrement' → subtract 1 from incoming TTL (drop if incoming TTL <= 1)
+TTL_POLICIES = [
+    ('10.0.2.0/24', 'set40'),      # Traffic to h2 subnet: force TTL = 40
+    ('10.0.4.0/24', 'decrement'),  # Traffic to h4 subnet: TTL := TTL - 1
+]
+
 def get_ttl_policy(dst_ip_str):
     """
     Return the TTL mode ('set40' / 'decrement' / None) based on destination.
@@ -96,6 +115,11 @@ def get_ttl_policy(dst_ip_str):
     """
     # TODO: Parse dst_ip_str and check if it belongs to any prefix in TTL_POLICIES.
     #       Return the corresponding mode ('set40' or 'decrement'), or None.
+    ip = ip_address(dst_ip_str)
+    for network, ttl_mode in TTL_POLICIES: 
+        net = ip_network(network)
+        if ip in net:
+            return ttl_mode
     return None
 
 def handle(pkt):
@@ -113,6 +137,8 @@ def handle(pkt):
     nh, egress = lpm_select(dst_ip)
     if not nh or not egress:
         # TODO: Print mandatory drop log line:
+        print(f"[DROP] dst={dst_ip} reason=NO_ROUTE", flush=True)
+
         # [DROP] dst=<dst_ip> reason=NO_ROUTE
         # Make sure to include flush=True
         return
@@ -129,14 +155,21 @@ def handle(pkt):
     mode = get_ttl_policy(dst_ip)
     if mode == 'set40':
         # TODO: Set ip2.ttl = 40
-        pass
+        ip2.ttl = 40
+
     elif mode == 'decrement':
         # TODO: Check if incoming TTL <= 1:
         #       If so, print mandatory drop log line:
         #           [DROP] dst=<dst_ip> reason=TTL_EXPIRED
         #       and return immediately WITHOUT sending the packet.
         #       Otherwise: decrement TTL by 1 (ip2.ttl = ip2.ttl - 1).
-        pass
+        
+        if (ip2.ttl <= 1):
+            print(f"[DROP] dst={dst_ip} reason=TTL_EXPIRED", flush=True)
+            return
+        else: 
+            ip2.ttl = ip2.ttl - 1
+
     # If no policy matched (mode is None), leave ip2.ttl unchanged.
 
     # 5. Clear checksums/lengths so Scapy recalculates them
@@ -146,12 +179,13 @@ def handle(pkt):
     # 6. Mandatory forward log
     # TODO: Print forward log line in the exact format:
     # [FWD] dst=<dst_ip> nh=<next_hop_ip> iface=<egress_iface> ttl=<new_ttl>
+    print(f"[FWD] dst={dst_ip} nh={nh} iface={egress} ttl={ip2.ttl}", flush=True)
     # Make sure to include flush=True
 
     # 7. Transmit packet out egress interface
     # TODO: Send the modified packet using Scapy's send(ip2 / l4, iface=egress, verbose=False)
-    pass
-
+    send(ip2 / l4, iface=egress, verbose=False)
+    
 if __name__ == '__main__':
     print('[router_fw] listening on', IN_IFACES, flush=True)
     sniff(iface=IN_IFACES, filter="ip", prn=handle, store=False)
