@@ -25,6 +25,7 @@ from mininet.net import Mininet
 from mininet.topo import Topo
 from mininet.link import TCLink
 from mininet.log import setLogLevel
+import subprocess
 
 # ── Network Specification (from Lab Manual Section 5.4) ───────────────────────
 ROUTERS = ['r1', 'r2', 'r3', 'r4', 'r5']
@@ -82,11 +83,25 @@ class WeightedMeshTopo(Topo):
     """
     def build(self):
         # TODO: 1. Add hosts h1..h3 using self.addHost(...)
+        self.addHost('h1',ip='10.0.1.1/24')
+        self.addHost('h2', ip='10.0.2.1/24')
+        self.addHost('h3', ip='10.0.3.1/24')
+
         # TODO: 2. Add routers r1..r5 using self.addHost(...)
+        self.addHost('r1', ip=None)
+        self.addHost('r2', ip=None)
+        self.addHost('r3', ip=None)
+        self.addHost('r4', ip=None)
+        self.addHost('r5', ip=None)
+
         # TODO: 3. Add host-to-gateway links with specific interface names:
         #          - h1 <-> r1: h1-eth0 <-> r1-eth0
         #          - h2 <-> r4: h2-eth0 <-> r4-eth0
         #          - h3 <-> r5: h3-eth0 <-> r5-eth0
+        self.addLink('h1', 'r1', intfName2='r1-eth0', params2={'ip':'10.0.1.254/24'})
+        self.addLink('h2', 'r4', intfName2='r4-eth0', params2={'ip':'10.0.2.254/24'})
+        self.addLink('h3', 'r5', intfName2='r5-eth0', params2={'ip':'10.0.3.254/24'})
+
         # TODO: 4. Add inter-router links with specific interface names:
         #          - r1 <-> r2: r1-eth1 <-> r2-eth1
         #          - r1 <-> r3: r1-eth2 <-> r3-eth1
@@ -94,7 +109,12 @@ class WeightedMeshTopo(Topo):
         #          - r2 <-> r4: r2-eth2 <-> r4-eth1
         #          - r3 <-> r4: r3-eth2 <-> r4-eth2
         #          - r4 <-> r5: r4-eth3 <-> r5-eth2
-        pass
+        self.addLink('r1', 'r2', intfName1='r1-eth1', intfName2='r2-eth1', params1={'ip': '10.0.12.1/30'}, params2= {'ip': '10.0.12.2/30'})
+        self.addLink('r1', 'r3', intfName1='r1-eth2', intfName2='r3-eth1', params1={'ip': '10.0.13.1/30'}, params2= {'ip': '10.0.13.2/30'})
+        self.addLink('r1', 'r5', intfName1='r1-eth3', intfName2='r5-eth1', params1={'ip': '10.0.15.1/30'}, params2= {'ip': '10.0.15.2/30'})
+        self.addLink('r2', 'r4', intfName1='r2-eth2', intfName2='r4-eth1', params1={'ip': '10.0.24.1/30'}, params2= {'ip': '10.0.24.2/30'})
+        self.addLink('r3', 'r4', intfName1='r3-eth2', intfName2='r4-eth2', params1={'ip': '10.0.34.1/30'}, params2= {'ip': '10.0.34.2/30'})
+        self.addLink('r4', 'r5', intfName1='r4-eth3', intfName2='r5-eth2', params1={'ip': '10.0.45.1/30'}, params2= {'ip': '10.0.45.2/30'})
 
 
 def compute_routing_table(src_router):
@@ -119,7 +139,51 @@ def compute_routing_table(src_router):
     #       - Else:
     #             entry = (subnet, next_hop_ip, egress_iface, total_cost)
     #       Append to routing table list.
-    return []
+    # use dij to find the shortest path from src to each host subnet 
+    
+    # run dijkstra once over routers, end with two dicts
+    # dist[router] - the shortest cost to each router
+    # first_hop[router] - first hop on the path from src to goal router
+    pq = [(0, '', src_router)]
+    dist = {}
+    first_hop = {}
+    visited = set()
+
+    while pq:
+        cost, fh, node = heapq.heappop(pq)
+        if node in visited:
+            continue
+
+        visited.add(node)
+        dist[node] = cost
+        first_hop[node] = fh
+
+        for neighbor, edge_cost in ADJ[node]:
+            if neighbor in visited:
+                continue
+            if node == src_router: 
+                new_fh = neighbor
+            else:
+                new_fh = fh 
+            heapq.heappush(pq, (cost + edge_cost, new_fh, neighbor)) # cost, first_hop, node
+
+    # subnet loop - for each subnet find gateway router
+    routing_list = []
+
+    # HOST_SUBNETS[subnet] = gw_router, gw_iface, gw_ip, host_name, host_ip
+    
+    for subnet in sorted(HOST_SUBNETS.keys()):
+        gw, gw_iface = HOST_SUBNETS[subnet][0], HOST_SUBNETS[subnet][1]
+        if gw == src_router:
+            entry = (subnet, 'DIRECT', gw_iface, 0)
+        else:
+            cost = dist[gw]
+            fh = first_hop[gw]
+            iface, nh = LINK_DETAILS[src_router,fh] 
+            entry = (subnet, nh, iface, dist[gw])
+        routing_list.append(entry)
+
+    return routing_list
 
 
 def install_routes(net, all_tables):
@@ -134,6 +198,13 @@ def install_routes(net, all_tables):
     #              ip addr add <ip_cidr> dev <iface>
     #              ip link set <iface> up
 
+    for node_name, interfaces in INTERFACE_IPS.items():
+        node = net.get(node_name)
+        for iface, ip_cidr in interfaces.items():
+            node.cmd(f'ip addr flush dev {iface}')
+            node.cmd(f'ip addr add {ip_cidr} dev {iface}')
+            node.cmd(f'ip link set {iface} up')
+
     # TODO: 2. For each router r1..r5:
     #          - Enable kernel forwarding: sysctl -w net.ipv4.ip_forward=1
     #          - Disable reverse path filtering on all interfaces:
@@ -141,11 +212,22 @@ def install_routes(net, all_tables):
     #          - For each route (dst, nh, iface, cost) in all_tables[r_name]:
     #              if nh != 'DIRECT':
     #                  ip route replace <dst> via <nh> dev <iface>
+    for n_router in ROUTERS:
+        node = net.get(n_router)
+        node.cmd('sysctl -w net.ipv4.ip_forward=1')
+        node.cmd(f'for f in /proc/sys/net/ipv4/conf/*/rp_filter; do echo 0 > $f; done')
 
+        for dst, nh, iface, cost in all_tables[n_router]:
+            if nh != 'DIRECT':
+                node.cmd(f'ip route replace {dst} via {nh} dev {iface}')
+
+            
     # TODO: 3. For each host h1..h3:
     #          Set default route via its gateway IP:
     #              ip route replace default via <gateway_ip> dev <host_iface>
-    pass
+    for router, gw_iface, gw_ip, host, host_ip in HOST_SUBNETS.values():
+        node = net.get(host)
+        node.cmd(f'ip route replace default via {gw_ip} dev {list(INTERFACE_IPS[host])[0]}')
 
 
 def print_tables():
